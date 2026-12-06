@@ -18,7 +18,14 @@ import type { NormalizedToolCall } from "../types";
 import type { StepSink } from "./sink";
 import type { PiAi } from "./load";
 
-function recoveredCalls(text: string): PiAi.ToolCall[] {
+/**
+ * The tool calls a finished step wrote as prose. A step the endpoint cut off
+ * at its output limit can end inside a call, which the parser would repair
+ * into one with shortened arguments: nothing is recovered from it, and it
+ * keeps its "length" stop reason.
+ */
+function recoveredCalls(message: PiAi.AssistantMessage, text: string): PiAi.ToolCall[] {
+  if (message.stopReason === "length") return [];
   const calls: NormalizedToolCall[] = parseTextToolCalls(text, 0);
   return collapseTrademarkOwnerCalls(calls).map((call) => ({
     type: "toolCall",
@@ -111,7 +118,7 @@ class StreamingTolerance implements StepSink {
     this.route(this.think.flush());
     this.show(this.markup.flush());
     const recovered =
-      !this.sawProviderToolCall && this.rawText ? recoveredCalls(this.rawText) : [];
+      !this.sawProviderToolCall && this.rawText ? recoveredCalls(message, this.rawText) : [];
     for (const call of recovered) {
       this.next.toolInputStart({ id: call.id, name: call.name });
       this.next.toolCall(call);
@@ -155,7 +162,7 @@ class BufferedTolerance implements StepSink {
     const tagReasoning = [...fed.reasoning, ...flushed.reasoning].join("");
     const visibleRaw = [...fed.content, ...flushed.content].join("");
     // Only mine the text when the provider reported no tool call itself.
-    const recovered = providerCalls.length ? [] : recoveredCalls(visibleRaw);
+    const recovered = providerCalls.length ? [] : recoveredCalls(message, visibleRaw);
     const markup = new TextToolMarkupFilter();
     const visible = markup.feed(visibleRaw) + markup.flush();
 

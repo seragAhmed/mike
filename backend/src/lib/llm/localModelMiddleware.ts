@@ -39,6 +39,17 @@ function toolCallsFinishReason(original: FinishReason): FinishReason {
   return { unified: "tool-calls", raw: original.raw };
 }
 
+/**
+ * A reply the endpoint cut off at its output limit can end inside a tool
+ * call. parseTextToolCalls accepts an unclosed block and repairs its JSON, so
+ * mining that text would produce a call with shortened arguments. Nothing is
+ * recovered from such a reply and it keeps its "length" finish reason, which
+ * the caller reports as the output limit.
+ */
+function cutOffAtOutputLimit(reason: FinishReason | undefined): boolean {
+  return reason?.unified === "length";
+}
+
 const TEXT_ID = "text-0";
 const REASONING_ID = "reasoning-0";
 
@@ -116,9 +127,12 @@ function replayAsStream(generated: GenerateResult): ReadableStream<StreamPart> {
       }
 
       // Only mine the text for tool calls when the provider did not manage to
-      // report any itself.
+      // report any itself, and finished writing its reply.
       let toolCalls: NormalizedToolCall[] | null = null;
-      if (!providerToolCalls.length) {
+      if (
+        !providerToolCalls.length &&
+        !cutOffAtOutputLimit(generated.finishReason)
+      ) {
         try {
           toolCalls = toolCallsFromText(visibleRaw);
         } catch (error) {
@@ -255,7 +269,11 @@ function tolerantTransform(): TransformStream<StreamPart, StreamPart> {
       }
 
       let recovered: StreamPart[] = [];
-      if (!sawProviderToolCall && rawText) {
+      if (
+        !sawProviderToolCall &&
+        rawText &&
+        !cutOffAtOutputLimit(deferredFinish?.finishReason)
+      ) {
         try {
           const calls = toolCallsFromText(rawText);
           recovered = calls ? toToolCallParts(calls) : [];
@@ -314,7 +332,10 @@ export function localModelToleranceMiddleware(): LanguageModelMiddleware {
         reasoning + [...fed.reasoning, ...flushed.reasoning].join("");
       const visibleRaw = [...fed.content, ...flushed.content].join("");
 
-      const calls = hasProviderToolCall ? null : toolCallsFromText(visibleRaw);
+      const calls =
+        hasProviderToolCall || cutOffAtOutputLimit(generated.finishReason)
+          ? null
+          : toolCallsFromText(visibleRaw);
       const markup = new TextToolMarkupFilter();
       const visible = markup.feed(visibleRaw) + markup.flush();
 

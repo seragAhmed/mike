@@ -23,8 +23,11 @@ afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => server.close()));
 });
 
-/** A local endpoint that writes each step's text in small pieces, as prose only. */
-async function localModel(steps: string[]) {
+/**
+ * A local endpoint that writes each step's text in small pieces, as prose only.
+ * `finishReasons` gives a step's finish reason when it is not "stop".
+ */
+async function localModel(steps: string[], finishReasons: string[] = []) {
   const server = await startLoopbackProvider((_request, res: ServerResponse) => {
     const text = steps[server.requests.length - 1] ?? "";
     sseHead(res);
@@ -33,7 +36,9 @@ async function localModel(steps: string[]) {
     }
     completionsChunk(res, {
       id: "c",
-      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      choices: [
+        { index: 0, delta: {}, finish_reason: finishReasons[server.requests.length - 1] ?? "stop" },
+      ],
       usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
     });
     completionsChunk(res, "[DONE]");
@@ -128,5 +133,38 @@ describe("a tolerant local model", () => {
     );
     // More than one text delta: the answer was not held back.
     expect(r.of("text").length).toBeGreaterThan(1);
+  });
+
+  // The endpoint stopped writing this call at its output limit: the document
+  // id is half-written and nothing closes the block.
+  const CUT_OFF_CALL = 'Let me look.\n<tool_call>{"name":"read_document","arguments":{"doc_id":"d1';
+
+  it.each([
+    ["a step that declares tools", [READ]],
+    ["a step without tools", undefined],
+  ])("does not run a tool call the output limit cut off, in %s", async (_step, tools) => {
+    const server = await localModel([CUT_OFF_CALL, "It says hello."], ["length"]);
+    const r = recorder();
+    const runTools = vi.fn(async (calls: NormalizedToolCall[]) =>
+      calls.map((call) => ({ tool_use_id: call.id, content: "hello" })),
+    );
+
+    const result = await streamPi({
+      model: "local-qwen",
+      systemPrompt: "S",
+      messages: [{ role: "user", content: "Read d1" }],
+      ...(tools ? { tools } : {}),
+      callbacks: r.callbacks,
+      runTools,
+    });
+
+    expect(runTools).not.toHaveBeenCalled();
+    expect(r.of("call")).toEqual([]);
+    // The turn ends there, named as cut off, with the markup still hidden.
+    expect(server.requests).toHaveLength(1);
+    expect(r.of("usage")).toEqual(["length"]);
+    expect(result.fullText).toContain("Let me look.\n");
+    expect(result.fullText).toContain("reached the model's output limit");
+    expect(result.fullText).not.toContain("tool_call");
   });
 });
