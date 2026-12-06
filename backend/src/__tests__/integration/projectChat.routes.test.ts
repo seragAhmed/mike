@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import request from "supertest";
 import { isReported } from "../../lib/observability/sentry";
+import type { ConnectorApprovalItem } from "@mike/contracts";
 
 // Same as chat.routes.test.ts: this file now sends more requests than the chat
 // limiter's 30-per-window budget, and the last ones would answer 429 before
@@ -222,6 +223,16 @@ vi.mock("../../lib/documentWorkspace", async (importOriginal) => ({
     findNewAttachmentsOutsideWorkspace,
 }));
 
+// Approved connector actions run through this; the tests below decide when
+// each one completes.
+const { executeApprovedGoogleWorkspaceCall } = vi.hoisted(() => ({
+    executeApprovedGoogleWorkspaceCall: vi.fn(),
+}));
+vi.mock("../../lib/integrations/googleWorkspace", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../../lib/integrations/googleWorkspace")>()),
+    executeApprovedGoogleWorkspaceCall,
+}));
+
 vi.mock("../../lib/access", () => ({
     checkProjectAccess: (...args: unknown[]) => checkProjectAccess(...args),
     ensureDocAccess: vi.fn(async () => ({ ok: true, isCreator: true })),
@@ -234,7 +245,11 @@ vi.mock("../../lib/access", () => ({
 }));
 
 import { app } from "../../app";
-import { getActiveAssistantTurn, resetAssistantTurnRunsForTests } from "../../lib/assistantTurnRuns";
+import {
+    getActiveAssistantTurn,
+    getAssistantTurnRun,
+    resetAssistantTurnRunsForTests,
+} from "../../lib/assistantTurnRuns";
 import { chatTurnAuditEvents, type ChatTurnAuditBase } from "../../lib/audit";
 import { spotlight } from "../../modules/chat/engine/index";
 import { createServerSupabase } from "../../lib/supabase";
@@ -1312,5 +1327,214 @@ describe("POST /projects/:projectId/chat", () => {
       expect.objectContaining({ projectId: "p1" }),
     );
     expect(scheduleMemoryConsolidation).toHaveBeenCalledTimes(1);
+    });
+
+    describe("approved connector actions and Stop", () => {
+        const approvalFor = (id: string, eventId: string): ConnectorApprovalItem => ({
+            id,
+            kind: "approval",
+            connector_name: "Google Calendar",
+            tool_name: "google_calendar_update_event",
+            title: "Move meeting",
+            arguments: { calendar_id: "primary", event_id: eventId },
+            binding: {
+                type: "google",
+                provider: "google-calendar",
+                grant_id: "reviewed-grant",
+                etag: "reviewed-version",
+            },
+        });
+        const first = approvalFor("approve-first", "event-1");
+        const second = approvalFor("approve-second", "event-2");
+        const outcome = (approval: ConnectorApprovalItem) => ({
+            content: JSON.stringify({ ok: true, data: { id: approval.id } }),
+            event: {
+                type: "mcp_tool_call",
+                connector_id: "google-calendar-native",
+                connector_name: "Google Calendar",
+                tool_name: approval.tool_name,
+                openai_tool_name: approval.tool_name,
+                status: "ok",
+            },
+        });
+        const body = {
+            ...VALID_BODY,
+            chat_id: "chat-1",
+            ask_inputs_response: {
+                assistant_message_id: "assistant-existing",
+                ask_event_id: "ask-1",
+                responses: [
+                    { id: first.id, kind: "approval", decision: "approve" },
+                    { id: second.id, kind: "approval", decision: "approve" },
+                ],
+            },
+        };
+        const stored = (approval: ConnectorApprovalItem) =>
+            expect.objectContaining({
+                type: "mcp_tool_call",
+                approval_id: approval.id,
+                status: "ok",
+            });
+        const cancelled = { type: "content", text: "Cancelled by user." };
+        let row: { content: unknown[] } & Record<string, unknown>;
+        // Runs at each read of the answered message.
+        let onMessageLoad: () => void;
+
+        beforeEach(() => {
+            executeApprovedGoogleWorkspaceCall.mockReset();
+            onMessageLoad = () => {};
+            row = {
+                id: "assistant-existing",
+                chat_id: "chat-1",
+                role: "assistant",
+                content: [
+                    { type: "ask_inputs", event_id: "ask-1", items: [first, second] },
+                ],
+                citations: null,
+                author_user_id: "u1",
+            };
+            // The shared fake answers every read with a chat row. This one
+            // also holds the answered assistant message, and its append RPCs
+            // add to that message as the database functions do.
+            const db = mockSupabase();
+            (db.from as ReturnType<typeof vi.fn>).mockImplementation(
+                (table: string) => {
+                    const q = makeQuery(table);
+                    if (table === "chat_messages") {
+                        (q.maybeSingle as ReturnType<typeof vi.fn>).mockImplementation(
+                            () => {
+                                onMessageLoad();
+                                return Promise.resolve({ data: row, error: null });
+                            },
+                        );
+                    }
+                    return q;
+                },
+            );
+            (db.rpc as ReturnType<typeof vi.fn>).mockImplementation(
+                (name: string, args: Record<string, unknown>) => {
+                    dbRpcCalls.push({ name, args });
+                    if (name === "append_chat_ask_inputs_response") {
+                        row.content = [...row.content, args.p_response];
+                    } else if (name === "append_chat_assistant_events") {
+                        row.content = [...row.content, ...(args.p_events as unknown[])];
+                    }
+                    return Promise.resolve({ data: "appended", error: null });
+                },
+            );
+            vi.mocked(createServerSupabase).mockReturnValueOnce(db as never);
+        });
+
+        it("runs each approved action once, in order, before the model context is built", async () => {
+            executeApprovedGoogleWorkspaceCall.mockImplementation(
+                async (_owner: unknown, approval: ConnectorApprovalItem) =>
+                    outcome(approval),
+            );
+
+            const res = await request(app)
+                .post("/projects/p1/chat")
+                .set("Authorization", "Bearer test")
+                .send(body);
+
+            expect(res.status).toBe(200);
+            expect(res.text).not.toContain('"type":"error"');
+            expect(
+                executeApprovedGoogleWorkspaceCall.mock.calls.map((call) => call[1]),
+            ).toEqual([first, second]);
+            // Both results are streamed, after the frame that names the turn.
+            const named = res.text.indexOf('"type":"chat_id"');
+            const firstResult = res.text.indexOf(`"approval_id":"${first.id}"`);
+            const secondResult = res.text.indexOf(`"approval_id":"${second.id}"`);
+            expect(named).toBeGreaterThan(-1);
+            expect(firstResult).toBeGreaterThan(named);
+            expect(secondResult).toBeGreaterThan(firstResult);
+            // The model is given the results: its context is built once, after
+            // the last action ran.
+            expect(buildProjectDocContext).toHaveBeenCalledTimes(1);
+            expect(buildProjectDocContext.mock.invocationCallOrder[0]).toBeGreaterThan(
+                executeApprovedGoogleWorkspaceCall.mock.invocationCallOrder[1],
+            );
+            expect(runLLMStream).toHaveBeenCalledTimes(1);
+            expect(row.content).toEqual([
+                expect.objectContaining({ type: "ask_inputs" }),
+                expect.objectContaining({ type: "ask_inputs_response" }),
+                stored(first),
+                stored(second),
+            ]);
+        });
+
+        it("does not start the next approved action when Stop lands during the first", async () => {
+            let finishFirst!: () => void;
+            executeApprovedGoogleWorkspaceCall.mockImplementation(
+                (_owner: unknown, approval: ConnectorApprovalItem) =>
+                    new Promise((resolve) => {
+                        finishFirst = () => resolve(outcome(approval));
+                    }),
+            );
+
+            const response = request(app)
+                .post("/projects/p1/chat")
+                .set("Authorization", "Bearer test")
+                .send(body)
+                .then((res) => res);
+            await vi.waitFor(() => {
+                expect(executeApprovedGoogleWorkspaceCall).toHaveBeenCalledTimes(1);
+            });
+            // The turn exists while the action runs, so Stop can name it.
+            const turn = getActiveAssistantTurn("chat-1")!;
+            expect(turn.assistant_message_id).toBe("assistant-existing");
+            getAssistantTurnRun(turn.id)!.stop();
+            // The provider had the first action already; it completes.
+            finishFirst();
+            const text = (await response).text;
+
+            expect(executeApprovedGoogleWorkspaceCall).toHaveBeenCalledTimes(1);
+            expect(text).toContain(`"approval_id":"${first.id}"`);
+            expect(text).not.toContain(`"approval_id":"${second.id}"`);
+            expect(text).toContain('"type":"cancelled"');
+            expect(text).toContain("data: [DONE]");
+            expect(buildProjectDocContext).not.toHaveBeenCalled();
+            expect(runLLMStream).not.toHaveBeenCalled();
+            // The action that ran keeps its real outcome; the other has none.
+            expect(row.content).toEqual([
+                expect.objectContaining({ type: "ask_inputs" }),
+                expect.objectContaining({ type: "ask_inputs_response" }),
+                stored(first),
+                cancelled,
+            ]);
+            expect(scheduleMemoryConsolidation).not.toHaveBeenCalled();
+            expect(releaseMemoryConversationTurn).toHaveBeenCalledTimes(1);
+        });
+
+        it("runs no approved action when Stop lands before the first one starts", async () => {
+            executeApprovedGoogleWorkspaceCall.mockImplementation(
+                async (_owner: unknown, approval: ConnectorApprovalItem) =>
+                    outcome(approval),
+            );
+            // Stop the turn at the executor's read of the answered message:
+            // the first read of that row once the turn has started.
+            onMessageLoad = () => {
+                const turn = getActiveAssistantTurn("chat-1");
+                if (turn) getAssistantTurnRun(turn.id)!.stop();
+            };
+
+            const res = await request(app)
+                .post("/projects/p1/chat")
+                .set("Authorization", "Bearer test")
+                .send(body);
+
+            expect(res.status).toBe(200);
+            expect(executeApprovedGoogleWorkspaceCall).not.toHaveBeenCalled();
+            expect(res.text).toContain('"type":"chat_id"');
+            expect(res.text).not.toContain('"type":"mcp_tool_result"');
+            expect(res.text).toContain('"type":"cancelled"');
+            expect(res.text).toContain("data: [DONE]");
+            expect(runLLMStream).not.toHaveBeenCalled();
+            expect(row.content).toEqual([
+                expect.objectContaining({ type: "ask_inputs" }),
+                expect.objectContaining({ type: "ask_inputs_response" }),
+                cancelled,
+            ]);
+        });
     });
 });

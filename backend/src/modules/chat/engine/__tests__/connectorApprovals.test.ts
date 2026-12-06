@@ -357,6 +357,139 @@ describe("runApprovedConnectorActions", () => {
     expect(mocks.google).not.toHaveBeenCalled();
     expect(mocks.mcp).not.toHaveBeenCalled();
   });
+
+  describe("when the turn is stopped", () => {
+    const sent = {
+      content: '{"ok":true}',
+      event: {
+        type: "mcp_tool_call",
+        connector_id: "gmail-native",
+        connector_name: "Gmail",
+        tool_name: "gmail_send",
+        openai_tool_name: "gmail_send",
+        status: "ok",
+      },
+    };
+    const posted = {
+      content: "{}",
+      event: {
+        type: "mcp_tool_call",
+        connector_id: "c1",
+        connector_name: "Slack",
+        tool_name: "post",
+        openai_tool_name: "mcp_slack_post",
+        status: "ok",
+      },
+    };
+
+    async function bothApproved() {
+      const target = messageDb([askEvent]);
+      await appendAskInputsResponseToAssistantMessage(
+        target.db,
+        "chat-1",
+        {
+          assistant_message_id: "assistant-1",
+          ask_event_id: "ask-1",
+          responses: [
+            { id: "approve-gmail", kind: "approval", decision: "approve" },
+            { id: "approve-slack", kind: "approval", decision: "approve" },
+          ],
+        },
+        "user-1",
+      );
+      mocks.google.mockResolvedValue(sent);
+      mocks.mcp.mockResolvedValue(posted);
+      return target;
+    }
+    const run = (
+      db: never,
+      signal: AbortSignal,
+      onEvent?: (event: { approval_id?: string }) => void,
+    ) =>
+      runApprovedConnectorActions({
+        db,
+        chatId: "chat-1",
+        messageId: "assistant-1",
+        askEventId: "ask-1",
+        userId: "user-1",
+        signal,
+        onEvent,
+      });
+
+    it("runs no approved action once the turn was stopped before the first", async () => {
+      const { db, row, rpcCalls } = await bothApproved();
+      const stop = new AbortController();
+      stop.abort();
+
+      expect(await run(db, stop.signal)).toEqual([]);
+
+      expect(mocks.google).not.toHaveBeenCalled();
+      expect(mocks.mcp).not.toHaveBeenCalled();
+      expect(rpcCalls.map((call) => call.name)).toEqual([
+        "append_chat_ask_inputs_response",
+      ]);
+      expect(row.content.at(-1)).toMatchObject({ type: "ask_inputs_response" });
+    });
+
+    it("does not start the next action after a stop between two", async () => {
+      const { db, row } = await bothApproved();
+      const stop = new AbortController();
+      const seen: (string | undefined)[] = [];
+
+      const events = await run(db, stop.signal, (event) => {
+        seen.push(event.approval_id);
+        stop.abort();
+      });
+
+      expect(mocks.google).toHaveBeenCalledOnce();
+      expect(mocks.mcp).not.toHaveBeenCalled();
+      expect(seen).toEqual(["approve-gmail"]);
+      expect(events).toMatchObject([
+        { approval_id: "approve-gmail", status: "ok" },
+      ]);
+      expect(
+        row.content.filter((event) => event.type === "mcp_tool_call"),
+      ).toEqual(events);
+    });
+
+    it("keeps the real outcome of the action a stop found in flight", async () => {
+      const { db, row } = await bothApproved();
+      const stop = new AbortController();
+      // The email is already with the provider when Stop lands.
+      mocks.google.mockImplementation(async () => {
+        stop.abort();
+        return sent;
+      });
+
+      const events = await run(db, stop.signal);
+
+      expect(mocks.mcp).not.toHaveBeenCalled();
+      expect(events).toMatchObject([
+        { approval_id: "approve-gmail", status: "ok", result: '{"ok":true}' },
+      ]);
+      expect(row.content.at(-1)).toMatchObject({
+        approval_id: "approve-gmail",
+        status: "ok",
+      });
+    });
+
+    it("hands over each result as it completes, in order", async () => {
+      const { db } = await bothApproved();
+      const seen: (string | undefined)[] = [];
+      mocks.mcp.mockImplementation(async () => {
+        // The first result was already handed over when the second starts.
+        expect(seen).toEqual(["approve-gmail"]);
+        return posted;
+      });
+
+      const events = await run(db, new AbortController().signal, (event) =>
+        seen.push(event.approval_id),
+      );
+
+      expect(seen).toEqual(["approve-gmail", "approve-slack"]);
+      expect(events.map((event) => event.approval_id)).toEqual(seen);
+    });
+  });
 });
 
 describe("approval context replay", () => {

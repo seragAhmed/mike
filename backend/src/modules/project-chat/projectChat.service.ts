@@ -4,6 +4,11 @@
 // (`db`) plus request-derived primitives, does the pre-stream DB orchestration,
 // and RETURNS the prepared data (or a typed error). It never touches req/res.
 //
+// The model's view of the conversation (doc context, messages, workflow
+// store) is a second step, `buildModelContext`, because it reads the stored
+// history: a continuation that approved connector actions runs them in the
+// route first, under the turn's Stop signal, and only then builds it.
+//
 // IMPORTANT: the SSE streaming loop (header flush, runLLMStream, abort
 // handling, assistant-message persistence) stays in the route — its ordering
 // is delicate. Only the pre-stream preparation lives here.
@@ -14,7 +19,6 @@ import {
     type WebSearchPlan,
 } from "../../lib/webSearch";
 import { resolveRequestTimeZone } from "../../lib/userTime";
-import type { McpToolEvent } from "@mike/contracts";
 import {
     buildProjectDocContext,
     buildMessages,
@@ -24,7 +28,6 @@ import {
     enrichWithPriorEvents,
     loadUserMessageSentTimes,
     appendAskInputsResponseToAssistantMessage,
-    runApprovedConnectorActions,
     generateSpotlightNonce,
     spotlightFilename,
     type AskInputsResponseRequest,
@@ -54,7 +57,6 @@ import { replaysReasoning } from "../../lib/llm/registry";
 import { disownsReplayedToolRecord } from "../../lib/llm/models";
 import {
     beginMemoryConversationTurn,
-    releaseMemoryConversationTurn,
     type MemoryConversationTurn,
 } from "../../lib/memory/schedule";
 // A project chat IS a `chats` row, so its title is persisted by the chat
@@ -62,7 +64,6 @@ import {
 // this reaches chat via `chat.service` and re-exports the function by name —
 // the route imports everything it needs from its own service.
 import { updateChatTitle, type ChatWriteResult } from "../chat/chat.service";
-import { log } from "../../lib/log";
 
 export { updateChatTitle };
 export type { ChatWriteResult };
@@ -112,6 +113,15 @@ export async function insertAssistantMessage(
     return { ok: true };
 }
 
+/** What the model is given for a turn, built from the stored history. */
+export type ProjectChatModelContext = {
+    docIndex: Awaited<ReturnType<typeof buildProjectDocContext>>["docIndex"];
+    docStore: Awaited<ReturnType<typeof buildProjectDocContext>>["docStore"];
+    apiMessages: ReturnType<typeof buildMessages>;
+    workflowStore: Awaited<ReturnType<typeof buildWorkflowStore>>;
+    nonce: ReturnType<typeof generateSpotlightNonce>;
+};
+
 export type PreparedProjectChatStream = {
     chatId: string;
     chatTitle: string | null;
@@ -120,19 +130,20 @@ export type PreparedProjectChatStream = {
     // An ask_inputs continuation that could not be appended is not durable,
     // and must not trigger memory consolidation.
     completedTurnPersisted: boolean;
-    // Connector actions the user approved in this continuation, already run
-    // and appended; the route streams them before the model continues.
-    approvalEvents: McpToolEvent[];
+    // The ask_inputs response this continuation appended, when it approved
+    // connector actions. They have NOT run: the route runs them once the
+    // turn's run exists, so Stop can keep the ones not yet started from
+    // running, and builds the model context afterwards.
+    approvedActions: { messageId: string; askEventId: string } | null;
     // Whether the document-WRITING tools are offered this turn. This is a
     // question about the caller's standing on the PROJECT, never about their
     // standing in the thread — see the long note in prepareProjectChatStream.
     allowDocumentMutation: boolean;
     memorySharedAudience: boolean;
     memoryTurn: MemoryConversationTurn | null;
-    docIndex: Awaited<ReturnType<typeof buildProjectDocContext>>["docIndex"];
-    docStore: Awaited<ReturnType<typeof buildProjectDocContext>>["docStore"];
-    apiMessages: ReturnType<typeof buildMessages>;
-    workflowStore: Awaited<ReturnType<typeof buildWorkflowStore>>;
+    // Builds the model context. A throw leaves `memoryTurn` open; the caller
+    // releases it.
+    buildModelContext: () => Promise<ProjectChatModelContext>;
     legalResearchUs: boolean;
     webSearch: WebSearchPlan | null;
     apiKeys: Awaited<ReturnType<typeof getUserModelSettings>>["api_keys"];
@@ -144,7 +155,6 @@ export type PreparedProjectChatStream = {
     selectedReasoningLevel: ReturnType<
         typeof resolveEffectiveReasoningLevel
     >;
-    nonce: ReturnType<typeof generateSpotlightNonce>;
 };
 
 /** Authorize a project chat turn and assemble its caller-scoped document context. */
@@ -381,7 +391,7 @@ export async function prepareProjectChatStream(
     const lastUser = [...messages].reverse().find((m) => m.role === "user");
     let completedTurnPersisted = true;
     let memoryTurn: MemoryConversationTurn | null = null;
-    let approvalEvents: McpToolEvent[] = [];
+    let approvedActions: PreparedProjectChatStream["approvedActions"] = null;
     if (args.askInputsResponse) {
         const appendResult = await appendAskInputsResponseToAssistantMessage(
             db,
@@ -418,16 +428,19 @@ export async function prepareProjectChatStream(
         if (!completedTurnPersisted) {
             return { ok: false, status: 500, detail: "Failed to save message" };
         }
-        // The append above is the single-use claim; only now may an approved
-        // connector action run.
-        approvalEvents = await runApprovedConnectorActions({
-            db,
-            chatId,
-            messageId: args.askInputsResponse.assistant_message_id,
-            askEventId: args.askInputsResponse.ask_event_id,
-            userId,
-            orgId: projectAccess.project.org_id ?? null,
-        });
+        // The append above is the single-use claim; only after it may an
+        // approved connector action run. The route runs them, from the stored
+        // response, once the turn can be stopped.
+        if (
+            args.askInputsResponse.responses.some(
+                (item) => item.kind === "approval" && item.decision === "approve",
+            )
+        ) {
+            approvedActions = {
+                messageId: args.askInputsResponse.assistant_message_id,
+                askEventId: args.askInputsResponse.ask_event_id,
+            };
+        }
     } else if (lastUser) {
         const { error: userMessageError } = await db
             .from("chat_messages")
@@ -457,10 +470,14 @@ export async function prepareProjectChatStream(
         });
     }
 
-    // From here on a throw (document context, workflow store) would strand
-    // the conversation turn opened above: the route's finally block only runs
-    // once this function has returned it. Release on the way out instead.
-    try {
+    const {
+        api_keys: apiKeys,
+        legal_research_us: legalResearchUs,
+        title_model: titleModel,
+        personalisation,
+    } = modelSettings;
+
+    const buildModelContext = async (): Promise<ProjectChatModelContext> => {
         const { docIndex, docStore, folderPaths } = await buildProjectDocContext(
             projectId,
             userId,
@@ -542,12 +559,6 @@ export async function prepareProjectChatStream(
             systemPromptExtra += `\n\nUSER-ATTACHED DOCUMENTS FOR THIS TURN:\nThe user has attached the following document(s) directly to their latest message. Treat these as the primary focus of the request unless their message clearly says otherwise.\n${lines.join("\n")}`;
         }
 
-        const {
-            api_keys: apiKeys,
-            legal_research_us: legalResearchUs,
-            title_model: titleModel,
-            personalisation,
-        } = modelSettings;
         const personalisationPrompt = buildUserPersonalisationPrompt(
             personalisation,
             nonce,
@@ -576,54 +587,36 @@ export async function prepareProjectChatStream(
 
         const workflowStore = await buildWorkflowStore(userId, userEmail, db, projectAccess.project.org_id ?? null);
 
-        return {
-            ok: true,
-            prepared: {
-                chatId,
-                chatTitle,
-                lastUser,
-                completedTurnPersisted,
-                approvalEvents,
-                allowDocumentMutation,
-                memorySharedAudience,
-                memoryTurn,
-                docIndex,
-                docStore,
-                apiMessages,
-                workflowStore,
-                legalResearchUs,
-                webSearch: webSearchPlanFor(
-                    modelSettings.web_search,
-                    selectedModel,
-                    apiKeys,
-                ),
-                apiKeys,
-                orgId: projectAccess.project.org_id ?? null,
-                titleModel,
-                subagentDefaults: {
-                    model: modelSettings.subagent_model,
-                    reasoning: modelSettings.subagent_reasoning,
-                },
+        return { docIndex, docStore, apiMessages, workflowStore, nonce };
+    };
+
+    return {
+        ok: true,
+        prepared: {
+            chatId,
+            chatTitle,
+            lastUser,
+            completedTurnPersisted,
+            approvedActions,
+            allowDocumentMutation,
+            memorySharedAudience,
+            memoryTurn,
+            buildModelContext,
+            legalResearchUs,
+            webSearch: webSearchPlanFor(
+                modelSettings.web_search,
                 selectedModel,
-                selectedReasoningLevel,
-                nonce,
+                apiKeys,
+            ),
+            apiKeys,
+            orgId: projectAccess.project.org_id ?? null,
+            titleModel,
+            subagentDefaults: {
+                model: modelSettings.subagent_model,
+                reasoning: modelSettings.subagent_reasoning,
             },
-        };
-    } catch (error) {
-        if (memoryTurn) {
-            try {
-                await releaseMemoryConversationTurn({
-                    db,
-                    surface: "chat",
-                    conversationId: chatId,
-                    turn: memoryTurn,
-                });
-            } catch {
-                log.warn("memory", "project chat activity release failed", {
-                    chatId,
-                });
-            }
-        }
-        throw error;
-    }
+            selectedModel,
+            selectedReasoningLevel,
+        },
+    };
 }

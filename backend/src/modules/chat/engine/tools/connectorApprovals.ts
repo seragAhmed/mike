@@ -8,7 +8,8 @@ import { teamOrgIdOf } from "../../../../lib/personalOrgs";
 // same one-step append that makes answers single-use records it, and only
 // after that append succeeds does `runApprovedConnectorActions` run the
 // approved items — from the persisted event, never from the client — and
-// append their results to the same assistant message.
+// append their results to the same assistant message. The route calls it once
+// the turn's run exists, so Stop reaches the items that have not started.
 import type {
   AskInputsEvent,
   AskInputResponseItem,
@@ -114,6 +115,14 @@ export async function runApprovedConnectorActions(args: {
    * event keeps its truncated result, never the document.
    */
   onExternalSource?: (source: ExternalSource) => void;
+  /**
+   * The turn's stop signal, checked before each item: once it has fired, the
+   * items that have not started do not run. An item already sent to its
+   * provider is not cancelled, and its real outcome is recorded as usual.
+   */
+  signal?: AbortSignal;
+  /** Receives each result as its item completes, before the batch is stored. */
+  onEvent?: (event: McpToolEvent) => void;
 }): Promise<McpToolEvent[]> {
   const { db, chatId, messageId, askEventId, userId } = args;
   const row = await loadAssistantMessage(db, chatId, messageId);
@@ -145,6 +154,7 @@ export async function runApprovedConnectorActions(args: {
   const events: McpToolEvent[] = [];
   for (const item of ask.items.filter(isApprovalItem)) {
     if (!approved.has(item.id)) continue;
+    if (args.signal?.aborted) break;
     const execution = await executeApprovedItem(owner, item, db);
     const { content: result, event } = execution;
     const source =
@@ -158,12 +168,14 @@ export async function runApprovedConnectorActions(args: {
     // resumed request receives the text in memory above, and the provider's
     // text is never written into chat history.
     const stored = source ? externalSourceReference(source.document) : result;
-    events.push({
+    const recorded: McpToolEvent = {
       ...event,
       ...(event.error ? { error: TOOL_ERROR_MESSAGE } : {}),
       approval_id: item.id,
       result: stored.slice(0, MAX_APPROVAL_RESULT_CHARS),
-    });
+    };
+    events.push(recorded);
+    args.onEvent?.(recorded);
   }
   if (events.length) {
     await appendAssistantEventsToMessage(

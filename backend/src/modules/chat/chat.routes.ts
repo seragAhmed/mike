@@ -29,6 +29,7 @@ import {
     buildStoppedAssistantMessage,
     isAbortError,
     isMeaningfulTextlessAssistantOutput,
+    runApprovedConnectorActions,
     runLLMStream,
     stripTransientAssistantEvents,
     throwIfTurnStopped,
@@ -81,6 +82,8 @@ import {
 } from "../../lib/workspace";
 import { log } from "../../lib/log";
 import { beginDesktopChatTurn } from "./chat.desktopJournal";
+import type { McpToolEvent } from "@mike/contracts";
+import type { ExternalSource } from "../../lib/sourceDocuments";
 
 export const chatRouter = Router();
 
@@ -601,10 +604,7 @@ chatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
         canCurateProjectMemory,
         memorySharedAudience,
         memoryTurn,
-        docIndex,
-        docStore,
-        apiMessages,
-        workflowStore,
+        buildModelContext,
         legalResearchUs,
         webSearch,
         apiKeys,
@@ -613,8 +613,7 @@ chatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
         subagentDefaults,
         selectedModel,
         selectedReasoningLevel,
-        nonce,
-        approvalEvents,
+        approvedActions,
     } = prep.prepared;
     let chatTitle = prep.prepared.chatTitle;
     let completedTurnPersisted = prep.prepared.completedTurnPersisted;
@@ -627,14 +626,13 @@ chatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
         messageId: turnMessageId,
     });
 
-    devLog("[chat/stream] starting LLM stream", {
-        apiMessageCount: apiMessages.length,
-        docCount: Object.keys(docIndex).length,
-        workflowCount: Object.keys(workflowStore).length,
-    });
-
     let journal: Awaited<ReturnType<typeof beginDesktopChatTurn>> | undefined;
     try {
+        // The model context reads the stored history. Connector actions the
+        // user approved run below, once the turn can be stopped, and the
+        // model must see their results: that continuation builds it after
+        // them. Every other turn builds it here, before anything streams.
+        let modelContext = approvedActions ? null : await buildModelContext();
         // The generation is a server-owned run from here on: it survives the
         // caller's socket (a refresh, a closed tab) and only the Stop
         // endpoint aborts it. One run per chat at a time.
@@ -719,7 +717,43 @@ chatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
                     ...(assistantMessageId ? { assistantMessageId } : {}),
                 })}\n\n`,
             );
-            writeApprovedConnectorFrames(write, approvalEvents);
+
+            // The client can name this turn from the frame above, so Stop
+            // reaches the approved actions: one that has not started when the
+            // turn is stopped does not run. Each result streams as it lands.
+            const approvalEvents: McpToolEvent[] = [];
+            const approvedSources: ExternalSource[] = [];
+            if (approvedActions) {
+                await runApprovedConnectorActions({
+                    db,
+                    chatId,
+                    messageId: approvedActions.messageId,
+                    askEventId: approvedActions.askEventId,
+                    userId,
+                    orgId,
+                    signal: stream.signal,
+                    onExternalSource: (source) => approvedSources.push(source),
+                    onEvent: (event) => {
+                        approvalEvents.push(event);
+                        writeApprovedConnectorFrames(write, [event]);
+                    },
+                });
+                // Stopped while they ran: what completed is stored with its
+                // real outcome, and the model is not called.
+                throwIfTurnStopped(stream.signal, {
+                    fullText: "",
+                    events: [],
+                    citations: [],
+                });
+            }
+            modelContext ??= await buildModelContext(approvedSources);
+            const { docIndex, docStore, apiMessages, workflowStore, nonce } =
+                modelContext;
+            devLog("[chat/stream] starting LLM stream", {
+                apiMessageCount: apiMessages.length,
+                docCount: Object.keys(docIndex).length,
+                workflowCount: Object.keys(workflowStore).length,
+            });
 
             const shouldGenerateTitle =
                 !chatTitle && !!lastUser?.content && !askInputsResponse;

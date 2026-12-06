@@ -29,6 +29,7 @@ import {
     isAbortError,
     logAssistantMessageFailure,
     requestIdOf,
+    runApprovedConnectorActions,
     runLLMStream,
     stripTransientAssistantEvents,
     throwIfTurnStopped,
@@ -150,10 +151,7 @@ projectChatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
         allowDocumentMutation,
         memorySharedAudience,
         memoryTurn,
-        docIndex,
-        docStore,
-        apiMessages,
-        workflowStore,
+        buildModelContext,
         legalResearchUs,
         webSearch,
         apiKeys,
@@ -162,8 +160,7 @@ projectChatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
         subagentDefaults,
         selectedModel,
         selectedReasoningLevel,
-        nonce,
-        approvalEvents,
+        approvedActions,
     } = prep.prepared;
     // Mutable: the title-generation flow below reassigns it once a title
     // has been persisted.
@@ -179,6 +176,11 @@ projectChatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
     });
 
     try {
+        // The model context reads the stored history. Connector actions the
+        // user approved run below, once the turn can be stopped, and the
+        // model must see their results: that continuation builds it after
+        // them. Every other turn builds it here, before anything streams.
+        let modelContext = approvedActions ? null : await buildModelContext();
         // The generation is a server-owned run: it survives the caller's
         // socket and only the Stop endpoint (POST /chat/:chatId/turn/:turnId/
         // stop) aborts it. `attachAssistantTurnSse` gives the same
@@ -215,7 +217,33 @@ projectChatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
                     ...(assistantMessageId ? { assistantMessageId } : {}),
                 })}\n\n`,
             );
-            writeApprovedConnectorFrames(write, approvalEvents);
+
+            // The client can name this turn from the frame above, so Stop
+            // reaches the approved actions: one that has not started when the
+            // turn is stopped does not run. Each result streams as it lands.
+            if (approvedActions) {
+                await runApprovedConnectorActions({
+                    db,
+                    chatId,
+                    messageId: approvedActions.messageId,
+                    askEventId: approvedActions.askEventId,
+                    userId,
+                    orgId,
+                    signal: stream.signal,
+                    onEvent: (event) =>
+                        writeApprovedConnectorFrames(write, [event]),
+                });
+                // Stopped while they ran: what completed is stored with its
+                // real outcome, and the model is not called.
+                throwIfTurnStopped(stream.signal, {
+                    fullText: "",
+                    events: [],
+                    citations: [],
+                });
+            }
+            modelContext ??= await buildModelContext();
+            const { docIndex, docStore, apiMessages, workflowStore, nonce } =
+                modelContext;
 
             const shouldGenerateTitle =
                 !chatTitle && !!lastUser?.content && !askInputsResponse;

@@ -21,10 +21,9 @@ import {
     type WebSearchPlan,
 } from "../../lib/webSearch";
 import { resolveRequestTimeZone } from "../../lib/userTime";
-import { createAssistantHistoryLoader, attachPriorReasoning, buildDocContext, buildMessages, buildUserPersonalisationPrompt, devLog, enrichWithPriorEvents, loadUserMessageSentTimes, buildWorkflowStore, appendAskInputsResponseToAssistantMessage, runApprovedConnectorActions, generateSpotlightNonce, type AskInputsResponseRequest, type ChatMessage, type SubagentDefaults } from "./engine/index";
+import { createAssistantHistoryLoader, attachPriorReasoning, buildDocContext, buildMessages, buildUserPersonalisationPrompt, devLog, enrichWithPriorEvents, loadUserMessageSentTimes, buildWorkflowStore, appendAskInputsResponseToAssistantMessage, generateSpotlightNonce, type AskInputsResponseRequest, type ChatMessage, type SubagentDefaults } from "./engine/index";
 import type { ExternalSource } from "../../lib/sourceDocuments";
 import { registerExternalSource } from "./engine/tools/externalSources";
-import type { McpToolEvent } from "@mike/contracts";
 import { getUserModelSettings, resolveUserChatSelection } from "../user/user.service";
 import {
     checkProjectAccess,
@@ -43,19 +42,31 @@ import { can } from "../../lib/permissions";
 import { resolveEffectiveReasoningLevel } from "../../lib/modelSelection";
 import { replaysReasoning } from "../../lib/llm/registry";
 import { disownsReplayedToolRecord } from "../../lib/llm/models";
-import { beginMemoryConversationTurn, releaseMemoryConversationTurn, type MemoryConversationTurn } from "../../lib/memory/schedule";
+import { beginMemoryConversationTurn, type MemoryConversationTurn } from "../../lib/memory/schedule";
 import { getAccessibleChat, validateAccessibleProjectId } from "./chat.access";
-import { log } from "../../lib/log";
 
 // ---------------------------------------------------------------------------
 // Pre-stream preparation for POST /chat (streaming)
 // ---------------------------------------------------------------------------
 //
 // This performs the DB work that precedes the SSE stream: resolving or creating
-// the chat, persisting the user message, opening the memory conversation turn,
-// building doc context + messages, and assembling the workflow store. It
-// RETURNS the prepared data; the route owns the header flush, runLLMStream
-// loop, and persistence.
+// the chat, persisting the user message, and opening the memory conversation
+// turn. It RETURNS the prepared data; the route owns the header flush,
+// runLLMStream loop, and persistence.
+//
+// The model's view of the conversation (doc context, messages, workflow
+// store) is a second step, `buildModelContext`, because it reads the stored
+// history: a continuation that approved connector actions runs them in the
+// route first, under the turn's Stop signal, and only then builds it.
+
+/** What the model is given for a turn, built from the stored history. */
+export type ChatModelContext = {
+    docIndex: Awaited<ReturnType<typeof buildDocContext>>["docIndex"];
+    docStore: Awaited<ReturnType<typeof buildDocContext>>["docStore"];
+    apiMessages: ReturnType<typeof buildMessages>;
+    workflowStore: Awaited<ReturnType<typeof buildWorkflowStore>>;
+    nonce: ReturnType<typeof generateSpotlightNonce>;
+};
 
 export type PreparedChatStream = {
     chatId: string;
@@ -66,9 +77,11 @@ export type PreparedChatStream = {
     // An ask_inputs continuation that could not be appended is not durable,
     // and must not trigger memory consolidation.
     completedTurnPersisted: boolean;
-    // Connector actions the user approved in this continuation, already run
-    // and appended; the route streams them before the model continues.
-    approvalEvents: McpToolEvent[];
+    // The ask_inputs response this continuation appended, when it approved
+    // connector actions. They have NOT run: the route runs them once the
+    // turn's run exists, so Stop can keep the ones not yet started from
+    // running, and builds the model context afterwards.
+    approvedActions: { messageId: string; askEventId: string } | null;
     // Whether the document-writing tools are offered this turn. A standalone
     // chat writes into the caller's own library, so it keeps them; a project
     // chat writes into the PROJECT, and that is a question about the caller's
@@ -80,10 +93,12 @@ export type PreparedChatStream = {
     canCurateProjectMemory: boolean;
     memorySharedAudience: boolean;
     memoryTurn: MemoryConversationTurn | null;
-    docIndex: Awaited<ReturnType<typeof buildDocContext>>["docIndex"];
-    docStore: Awaited<ReturnType<typeof buildDocContext>>["docStore"];
-    apiMessages: ReturnType<typeof buildMessages>;
-    workflowStore: Awaited<ReturnType<typeof buildWorkflowStore>>;
+    // Builds the model context. `approvedSources` are the source documents
+    // carried in the results of the approved actions the route just ran. A
+    // throw leaves `memoryTurn` open; the caller releases it.
+    buildModelContext: (
+        approvedSources?: ExternalSource[],
+    ) => Promise<ChatModelContext>;
     legalResearchUs: boolean;
     webSearch: WebSearchPlan | null;
     apiKeys: Awaited<ReturnType<typeof getUserModelSettings>>["api_keys"];
@@ -97,7 +112,6 @@ export type PreparedChatStream = {
     selectedReasoningLevel: ReturnType<
         typeof resolveEffectiveReasoningLevel
     >;
-    nonce: ReturnType<typeof generateSpotlightNonce>;
 };
 
 /** Authorize and prepare a chat turn, refusing active turns before saving input. */
@@ -399,10 +413,7 @@ export async function prepareChatStream(
     const lastUser = [...messages].reverse().find((m) => m.role === "user");
     let completedTurnPersisted = true;
     let memoryTurn: MemoryConversationTurn | null = null;
-    let approvalEvents: McpToolEvent[] = [];
-    // Sources carried in approved connector results, registered once the
-    // request's document context exists.
-    const approvedSources: ExternalSource[] = [];
+    let approvedActions: PreparedChatStream["approvedActions"] = null;
     if (args.askInputsResponse) {
         const appendResult = await appendAskInputsResponseToAssistantMessage(
             db,
@@ -439,17 +450,19 @@ export async function prepareChatStream(
         if (!completedTurnPersisted) {
             return { ok: false, status: 500, detail: "Failed to save message" };
         }
-        // The append above is the single-use claim; only now may an approved
-        // connector action run.
-        approvalEvents = await runApprovedConnectorActions({
-            db,
-            chatId,
-            messageId: args.askInputsResponse.assistant_message_id,
-            askEventId: args.askInputsResponse.ask_event_id,
-            userId,
-            orgId: contentOrgId,
-            onExternalSource: (source) => approvedSources.push(source),
-        });
+        // The append above is the single-use claim; only after it may an
+        // approved connector action run. The route runs them, from the stored
+        // response, once the turn can be stopped.
+        if (
+            args.askInputsResponse.responses.some(
+                (item) => item.kind === "approval" && item.decision === "approve",
+            )
+        ) {
+            approvedActions = {
+                messageId: args.askInputsResponse.assistant_message_id,
+                askEventId: args.askInputsResponse.ask_event_id,
+            };
+        }
     } else if (lastUser) {
         const { error: userMessageError } = await db
             .from("chat_messages")
@@ -481,10 +494,16 @@ export async function prepareChatStream(
         });
     }
 
-    // From here on a throw (document context, workflow store) would strand
-    // the conversation turn opened above: the route's finally block only runs
-    // once this function has returned it. Release on the way out instead.
-    try {
+    const {
+        api_keys: apiKeys,
+        legal_research_us: legalResearchUs,
+        title_model: titleModel,
+        personalisation,
+    } = modelSettings;
+
+    const buildModelContext = async (
+        approvedSources: ExternalSource[] = [],
+    ): Promise<ChatModelContext> => {
         const history = createAssistantHistoryLoader(db, chatId);
         const { docIndex, docStore } = await buildDocContext(
             messages,
@@ -520,12 +539,6 @@ export async function prepareChatStream(
             timeZone,
             recordForUser,
         );
-        const {
-            api_keys: apiKeys,
-            legal_research_us: legalResearchUs,
-            title_model: titleModel,
-            personalisation,
-        } = modelSettings;
         const personalisationPrompt = buildUserPersonalisationPrompt(
             personalisation,
             nonce,
@@ -551,57 +564,39 @@ export async function prepareChatStream(
 
         const workflowStore = await buildWorkflowStore(userId, userEmail, db, contentOrgId);
 
-        return {
-            ok: true,
-            prepared: {
-                chatId,
-                chatTitle,
-                lastUser,
-                resolvedProjectId,
-                completedTurnPersisted,
-                approvalEvents,
-                allowDocumentMutation,
-                canReadProjectMemory,
-                canCurateProjectMemory,
-                memorySharedAudience,
-                memoryTurn,
-                docIndex,
-                docStore,
-                apiMessages,
-                workflowStore,
-                legalResearchUs,
-                webSearch: webSearchPlanFor(
-                    modelSettings.web_search,
-                    selectedModel,
-                    apiKeys,
-                ),
-                apiKeys,
-                orgId: contentOrgId,
-                titleModel,
-                subagentDefaults: {
-                    model: modelSettings.subagent_model,
-                    reasoning: modelSettings.subagent_reasoning,
-                },
+        return { docIndex, docStore, apiMessages, workflowStore, nonce };
+    };
+
+    return {
+        ok: true,
+        prepared: {
+            chatId,
+            chatTitle,
+            lastUser,
+            resolvedProjectId,
+            completedTurnPersisted,
+            approvedActions,
+            allowDocumentMutation,
+            canReadProjectMemory,
+            canCurateProjectMemory,
+            memorySharedAudience,
+            memoryTurn,
+            buildModelContext,
+            legalResearchUs,
+            webSearch: webSearchPlanFor(
+                modelSettings.web_search,
                 selectedModel,
-                selectedReasoningLevel,
-                nonce,
+                apiKeys,
+            ),
+            apiKeys,
+            orgId: contentOrgId,
+            titleModel,
+            subagentDefaults: {
+                model: modelSettings.subagent_model,
+                reasoning: modelSettings.subagent_reasoning,
             },
-        };
-    } catch (error) {
-        if (memoryTurn) {
-            try {
-                await releaseMemoryConversationTurn({
-                    db,
-                    surface: "chat",
-                    conversationId: chatId,
-                    turn: memoryTurn,
-                });
-            } catch {
-                log.warn("memory", "chat activity release failed", {
-                    chatId,
-                });
-            }
-        }
-        throw error;
-    }
+            selectedModel,
+            selectedReasoningLevel,
+        },
+    };
 }
